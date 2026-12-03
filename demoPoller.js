@@ -2,10 +2,10 @@ const assert = require('assert');
 
 // 1. Setup Configuration
 //NR Config
-const NR_INSERT_KEY = $secure.NEW_RELIC_INGEST_KEY;
+const NEW_RELIC_INGEST_KEY = $secure.NEW_RELIC_INGEST_KEY;
 const NR_EVENT_STORE = 'externalStatusPages';
 const NR_ACCOUNT_ID = $secure.NR_ACCOUNT_ID;
-const NR_DATA_SOURCE = 'NewRelic';
+const NR_SOURCE = 'NewRelic';
 
 //API Configuration
 const API_URL = 'https://status.newrelic.com/api/v2/summary.json';
@@ -35,18 +35,18 @@ $http.get(API_URL, function(err, response, body) {
     .map(item => {
       return {
         "eventType": NR_EVENT_STORE,
-        "source": NR_DATA_SOURCE,
+        "source": NR_SOURCE,
         "entityName": `${item.name}`,
         "parentGroup": groupMap[item.group_id] || "Global",
         "isOperational": item.status === 'operational' ? 1 : 0,
-        "serviceName": `${NR_DATA_SOURCE} - ${item.name}`, // add an appName, serviceName, or appId (or entity.Name/entity.guid if known) if possible to cause entity synthesis
+        "serviceName": `${NR_SOURCE} - ${item.name}`, // add an appName, serviceName, or appId (or entity.Name/entity.guid if known) if possible to cause entity synthesis
         ...item
       };
     });
   $http.post({
     uri: NR_URL,
     headers: {
-      'Api-Key': NR_INSERT_KEY,
+      'Api-Key': NEW_RELIC_INGEST_KEY,
       'Content-Type': 'application/json'
     },
     body: JSON.stringify(nrPayload)
