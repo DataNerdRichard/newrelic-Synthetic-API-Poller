@@ -38,22 +38,50 @@ Note: `$http` is **not** available in browser scripts — that's API-monitor onl
 
 Source: [Write synthetic API tests](https://docs.newrelic.com/docs/synthetics/synthetic-monitoring/scripting-monitors/write-synthetic-api-tests/), [Import Node.js modules](https://docs.newrelic.com/docs/synthetics/synthetic-monitoring/scripting-monitors/import-nodejs-modules/).
 
-## 3. Standard logging mode
+## 3. Standard logging
 
-Every script gets a `DEBUG` flag at the top. Default is `false` (silent — no log noise in normal runs). When `true`, every action logs its start and stop.
+Every script sets a `LOG_LEVEL` at the top (default `INFO`). Log lines at or above that level are sent to New Relic as `SyntheticEvents` events (section 4), batched and sent once at the end of the run. `DEBUG` (default `false`) additionally mirrors them to the script log; leave it off in normal runs.
+
+| Level | Use for |
+|---|---|
+| `DEBUG` | Start of each action |
+| `INFO` | Normal progress; completion of each action, with `durationMs` |
+| `WARN` | Unexpected, but the script continued (e.g. one optional call failed) |
+| `ERROR` | An operation failed |
+| `FATAL` | The script cannot continue. Log it, then rethrow so the monitor fails. |
+
+Never log credentials or tokens.
 
 ```javascript
-const DEBUG = false; // true = verbose start/stop logging for every action, false = silent (default)
+const DEBUG = false; // true = also mirror every log line to the script log (console), false = silent (default)
+const LOG_LEVEL = 'INFO'; // minimum level sent to New Relic: DEBUG | INFO | WARN | ERROR | FATAL
+const NR_LOG_EVENT_TYPE = 'SyntheticEvents'; // log events always use this type
 
-function log(action, status) {
-  if (DEBUG) console.log(`[${status}] ${action}`);
+const LEVELS = { DEBUG: 0, INFO: 1, WARN: 2, ERROR: 3, FATAL: 4 };
+const logBuffer = []; // batched, sent once at the end of the run
+
+function log(level, step, message, attributes = {}) {
+  if (LEVELS[level] < LEVELS[LOG_LEVEL]) return;
+  if (DEBUG) console.log(`[${level}] ${step}: ${message}`);
+  logBuffer.push({ level, step, message, ...attributes });
 }
 
-async function step(name, fn) {
-  log(name, 'START');
+// Logs start (DEBUG) and completion with duration (INFO). Failures are rethrown; the caller logs them at the right level.
+async function step(name, fn, attributes = {}) {
+  log('DEBUG', name, 'start', attributes);
+  const start = Date.now();
   const result = await fn();
-  log(name, 'END');
+  log('INFO', name, 'done', { ...attributes, durationMs: Date.now() - start });
   return result;
+}
+
+// Call once at the end of the script (in `finally`). Never masks the script's real failure.
+async function flushLogs() {
+  try {
+    if (logBuffer.length) await sendEvent(logBuffer.splice(0), NR_LOG_EVENT_TYPE);
+  } catch (e) {
+    console.log(`Failed to send log events: ${e.message}`);
+  }
 }
 ```
 
@@ -92,9 +120,9 @@ const NR_URL = `https://insights-collector.newrelic.com/v1/accounts/${NR_ACCOUNT
 const NR_EVENT_TYPE = 'SyntheticEvents'; // default; change only if the script needs its own event type
 const NR_SOURCE = 'yourwebsite.com Login Check'; // change per script to identify this check
 
-function sendEvent(attributes = {}) {
+function sendEvent(attributes = {}, eventType = NR_EVENT_TYPE) {
   return new Promise((resolve, reject) => {
-    const payload = JSON.stringify([{ eventType: NR_EVENT_TYPE, source: NR_SOURCE, ...attributes }]);
+    const payload = JSON.stringify([].concat(attributes).map((a) => ({ eventType, source: NR_SOURCE, ...a })));
     const req = https.request(
       NR_URL,
       {
@@ -116,7 +144,7 @@ function sendEvent(attributes = {}) {
 }
 ```
 
-Call it with just the extra attributes — `eventType` and `source` are already baked in:
+Call it with just the extra attributes — `eventType` and `source` are already baked in. Pass an array to send several events in one request, and a second argument to override the event type:
 
 ```javascript
 await sendEvent({ outcome: 'success', durationMs: 842 });
@@ -124,21 +152,18 @@ await sendEvent({ outcome: 'success', durationMs: 842 });
 
 ### Reporting per-step duration in a multi-step script
 
-Build a `checkpoint()` helper on top of `sendEvent()` to time and report each major phase of a script. Unlike `step()` (section 3, which is debug-only logging), `checkpoint()` always reports — it's structured telemetry, not debug noise, so it isn't gated by `DEBUG`.
+Build a `checkpoint()` helper on top of `sendEvent()` to time and report each major phase of a script. Unlike log lines (section 3), which are gated by `LOG_LEVEL`, `checkpoint()` always reports — it's structured telemetry, not log noise.
 
 ```javascript
 async function checkpoint(name, fn) {
-  log(name, 'START');
   const start = Date.now();
   const result = await fn();
-  const durationMs = Date.now() - start;
-  log(name, 'END');
-  await sendEvent({ step: name, durationMs });
+  await sendEvent({ step: name, durationMs: Date.now() - start });
   return result;
 }
 ```
 
-Wrap each phase of the flow — login, action A, action B — in its own `checkpoint()`. Use `step()` for the fine-grained actions inside each phase if you want debug-mode visibility into them too:
+Wrap each phase of the flow — login, action A, action B — in its own `checkpoint()`. Use `step()` for the fine-grained actions inside each phase so they are logged too:
 
 ```javascript
 await checkpoint('login', async () => {
@@ -172,17 +197,35 @@ Source: [Introduction to the Event API](https://docs.newrelic.com/docs/data-apis
 const https = require('https');
 
 // ---- Logging ----
-const DEBUG = false; // true = verbose start/stop logging for every action, false = silent (default)
+const DEBUG = false; // true = also mirror every log line to the script log (console), false = silent (default)
+const LOG_LEVEL = 'INFO'; // minimum level sent to New Relic: DEBUG | INFO | WARN | ERROR | FATAL
+const NR_LOG_EVENT_TYPE = 'SyntheticEvents'; // log events always use this type
 
-function log(action, status) {
-  if (DEBUG) console.log(`[${status}] ${action}`);
+const LEVELS = { DEBUG: 0, INFO: 1, WARN: 2, ERROR: 3, FATAL: 4 };
+const logBuffer = []; // batched, sent once at the end of the run
+
+function log(level, step, message, attributes = {}) {
+  if (LEVELS[level] < LEVELS[LOG_LEVEL]) return;
+  if (DEBUG) console.log(`[${level}] ${step}: ${message}`);
+  logBuffer.push({ level, step, message, ...attributes });
 }
 
-async function step(name, fn) {
-  log(name, 'START');
+// Logs start (DEBUG) and completion with duration (INFO). Failures are rethrown; the caller logs them at the right level.
+async function step(name, fn, attributes = {}) {
+  log('DEBUG', name, 'start', attributes);
+  const start = Date.now();
   const result = await fn();
-  log(name, 'END');
+  log('INFO', name, 'done', { ...attributes, durationMs: Date.now() - start });
   return result;
+}
+
+// Call once at the end of the script (in `finally`). Never masks the script's real failure.
+async function flushLogs() {
+  try {
+    if (logBuffer.length) await sendEvent(logBuffer.splice(0), NR_LOG_EVENT_TYPE);
+  } catch (e) {
+    console.log(`Failed to send log events: ${e.message}`);
+  }
 }
 
 // ---- Optional: New Relic Event API ----
@@ -192,9 +235,9 @@ const NR_URL = `https://insights-collector.newrelic.com/v1/accounts/${NR_ACCOUNT
 const NR_EVENT_TYPE = 'SyntheticEvents'; // default; change only if the script needs its own event type
 const NR_SOURCE = 'yourwebsite.com Login Check'; // change per script to identify this check
 
-function sendEvent(attributes = {}) {
+function sendEvent(attributes = {}, eventType = NR_EVENT_TYPE) {
   return new Promise((resolve, reject) => {
-    const payload = JSON.stringify([{ eventType: NR_EVENT_TYPE, source: NR_SOURCE, ...attributes }]);
+    const payload = JSON.stringify([].concat(attributes).map((a) => ({ eventType, source: NR_SOURCE, ...a })));
     const req = https.request(
       NR_URL,
       { method: 'POST', headers: { 'Api-Key': NEW_RELIC_INGEST_KEY, 'Content-Type': 'application/json' } },
@@ -209,28 +252,34 @@ function sendEvent(attributes = {}) {
   });
 }
 
-// Reports per-step duration for multi-step scripts (always runs, not gated by DEBUG)
+// Reports per-step duration for multi-step scripts (always runs, not gated by LOG_LEVEL)
 async function checkpoint(name, fn) {
-  log(name, 'START');
   const start = Date.now();
   const result = await fn();
-  const durationMs = Date.now() - start;
-  log(name, 'END');
-  await sendEvent({ step: name, durationMs });
+  await sendEvent({ step: name, durationMs: Date.now() - start });
   return result;
 }
 
 // ---- Script body ----
-await checkpoint('login', async () => {
-  await step('navigate to target page', () => $webDriver.get('https://yourwebsite.com'));
-  // ... locate elements, interact, assert ...
-});
+let failure;
+try {
+  await checkpoint('login', async () => {
+    await step('navigate to target page', () => $webDriver.get('https://yourwebsite.com'));
+    // ... locate elements, interact, assert ...
+  });
 
-await checkpoint('action A', async () => {
-  // ...
-});
+  await checkpoint('action A', async () => {
+    // ...
+  });
 
-await checkpoint('action B', async () => {
-  // ...
-});
+  await checkpoint('action B', async () => {
+    // ...
+  });
+} catch (e) {
+  log('FATAL', 'run', e.message);
+  failure = e;
+} finally {
+  await flushLogs();
+}
+if (failure) throw failure;
 ```
